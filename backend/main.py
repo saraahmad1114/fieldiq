@@ -1000,8 +1000,8 @@ def safety_warning_for(question: str, chunks: list[dict]) -> Optional[str]:
 #   LLM_PROVIDER_ORDER=gemini,groq   (default; try in this order)
 #   LLM_PROVIDER=gemini|groq|none    (optional single-provider override;
 #                                     "none" forces extractive answers)
-#   GEMINI_API_KEY / GEMINI_MODEL    (default model gemini-2.0-flash)
-#   GROQ_API_KEY   / GROQ_MODEL      (default llama-3.3-70b-versatile)
+#   GEMINI_API_KEY / GEMINI_MODEL    (default model gemini-2.5-flash)
+#   GROQ_API_KEY   / GROQ_MODEL      (default openai/gpt-oss-120b)
 #   LLM_TIMEOUT_SECONDS              (default 20)
 # Providers without a key are skipped. If every configured provider
 # errors / rate-limits / times out, the extractive answer is returned.
@@ -1009,8 +1009,8 @@ def safety_warning_for(question: str, chunks: list[dict]) -> Optional[str]:
 
 LLM_PROVIDERS = ("gemini", "groq")
 DEFAULT_MODELS = {
-    "gemini": "gemini-2.0-flash",
-    "groq": "llama-3.3-70b-versatile",
+    "gemini": "gemini-2.5-flash",
+    "groq": "openai/gpt-oss-120b",
 }
 
 
