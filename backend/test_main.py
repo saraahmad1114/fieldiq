@@ -41,8 +41,8 @@ def manager():
     return auth(MANAGER)
 
 
-@pytest.fixture(scope="module")
-def other():
+@pytest.fixture()
+def other():  # function-scoped: password-reset test revokes tokens
     return auth(OTHER)
 
 
@@ -433,7 +433,7 @@ def test_llm_gemini_primary_with_validated_citations(tech, monkeypatch):
         return {"text": "Cavitation is caused by low inlet pressure "
                         "[Centrifugal Pump Operations Manual p.12]. "
                         "Fake cite [Invented Manual p.99] must be stripped.",
-                "model": "gemini-2.0-flash",
+                "model": "gemini-2.5-flash",
                 "usage": {"prompt_tokens": 100, "completion_tokens": 20,
                           "total_tokens": 120}}
 
@@ -452,7 +452,7 @@ def test_llm_gemini_primary_with_validated_citations(tech, monkeypatch):
     assert body["citations"][0]["page"] == 12
     llm = body["llm"]
     assert llm["provider"] == "gemini"
-    assert llm["model"] == "gemini-2.0-flash"
+    assert llm["model"] == "gemini-2.5-flash"
     assert llm["usage"]["total_tokens"] == 120
     assert llm["latency_ms"] is not None
     assert llm["attempted_providers"] == ["gemini"]
@@ -469,7 +469,7 @@ def test_llm_falls_back_gemini_to_groq(tech, monkeypatch):
     def fake_groq(system, user):
         return {"text": "Check the suction strainer and liquid level "
                         "[Centrifugal Pump Operations Manual p.12].",
-                "model": "llama-3.3-70b-versatile",
+                "model": "openai/gpt-oss-120b",
                 "usage": {"prompt_tokens": 90, "completion_tokens": 15,
                           "total_tokens": 105}}
 
@@ -482,7 +482,7 @@ def test_llm_falls_back_gemini_to_groq(tech, monkeypatch):
     assert "suction strainer" in body["answer"]
     llm = body["llm"]
     assert llm["provider"] == "groq"
-    assert llm["model"] == "llama-3.3-70b-versatile"
+    assert llm["model"] == "openai/gpt-oss-120b"
     assert llm["attempted_providers"] == ["gemini", "groq"]
     assert "429" in llm["fallback_reason"]
 
@@ -538,7 +538,7 @@ def test_llm_provider_order_and_none_override(tech, monkeypatch):
         main_module, "call_groq",
         lambda s, u: {"text": "Groq answer "
                               "[Centrifugal Pump Operations Manual p.12].",
-                      "model": "llama-3.3-70b-versatile", "usage": None})
+                      "model": "openai/gpt-oss-120b", "usage": None})
     monkeypatch.setattr(
         main_module, "call_gemini",
         lambda s, u: (_ for _ in ()).throw(AssertionError("gemini called")))
@@ -562,7 +562,7 @@ def test_llm_missing_citation_gets_sources_appended(tech, monkeypatch):
     monkeypatch.setattr(
         main_module, "call_gemini",
         lambda s, u: {"text": "Cavitation damages the impeller.",
-                      "model": "gemini-2.0-flash", "usage": None})
+                      "model": "gemini-2.5-flash", "usage": None})
     resp = client.post("/api/v1/ai/chat", headers=tech,
                        json={"question": "What causes pump cavitation?",
                              "equipment_id": "EQ-1001"})
@@ -691,3 +691,373 @@ def test_upload_validation(engineer, tech):
         files={"file": ("manual.pdf", _make_pdf(["Hello pump."]),
                         "application/pdf")})
     assert resp.status_code == 403
+
+
+# ------------------------------------------------- MVP completion: auth
+
+def test_refresh_token_rotation_and_logout_revokes():
+    resp = client.post("/api/v1/auth/login",
+                       json={"email": TECH[0], "password": TECH[1]})
+    body = resp.json()
+    assert body["refresh_token"] and body["expires_in"] > 0
+    refreshed = client.post("/api/v1/auth/refresh",
+                            json={"refresh_token": body["refresh_token"]})
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["access_token"] != body["access_token"]
+    # Old refresh token is single-use.
+    assert client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": body["refresh_token"]}).status_code == 401
+    headers = {"Authorization": f"Bearer {refreshed.json()['access_token']}"}
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
+    out = client.post("/api/v1/auth/logout", headers=headers,
+                      json={"refresh_token": refreshed.json()["refresh_token"]})
+    assert out.status_code == 200
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+    assert client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refreshed.json()["refresh_token"]}
+    ).status_code == 401
+
+
+def test_expired_access_token_rejected():
+    import time as _time
+    token = login(*TECH)
+    main_module.store.tokens[token]["expires_at"] = _time.time() - 1
+    resp = client.get("/api/v1/auth/me",
+                      headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "token_expired"
+
+
+def test_password_reset_flow_demo_mode():
+    # Unknown email: same 200, no token (no enumeration).
+    resp = client.post("/api/v1/auth/password-reset/request",
+                       json={"email": "nobody@fieldiq.demo"})
+    assert resp.status_code == 200
+    assert "reset_token" not in resp.json()
+    resp = client.post("/api/v1/auth/password-reset/request",
+                       json={"email": OTHER[0]})
+    token = resp.json()["reset_token"]  # demo mode only
+    assert client.post("/api/v1/auth/password-reset/confirm",
+                       json={"token": token,
+                             "new_password": "short"}).status_code == 422
+    ok = client.post("/api/v1/auth/password-reset/confirm",
+                     json={"token": token, "new_password": "other5678"})
+    assert ok.status_code == 200, ok.text
+    # Token single-use; new password works, old does not.
+    assert client.post("/api/v1/auth/password-reset/confirm",
+                       json={"token": token,
+                             "new_password": "other9999"}).status_code == 401
+    assert client.post("/api/v1/auth/login",
+                       json={"email": OTHER[0],
+                             "password": OTHER[1]}).status_code == 401
+    login(OTHER[0], "other5678")
+    # Restore for other tests.
+    resp = client.post("/api/v1/auth/password-reset/request",
+                       json={"email": OTHER[0]})
+    client.post("/api/v1/auth/password-reset/confirm",
+                json={"token": resp.json()["reset_token"],
+                      "new_password": OTHER[1]})
+
+
+def test_manager_user_management_rbac(tech, manager):
+    assert client.get("/api/v1/users", headers=tech).status_code == 403
+    users = client.get("/api/v1/users", headers=manager).json()
+    assert users["total"] == 3  # org-1 only
+    tech_id = [u for u in users["items"] if u["email"] == TECH[0]][0]["id"]
+    resp = client.patch(f"/api/v1/users/{tech_id}", headers=manager,
+                        json={"name": "Demo Technician"})
+    assert resp.status_code == 200
+    assert client.patch(f"/api/v1/users/{tech_id}", headers=tech,
+                        json={"role": "manager"}).status_code == 403
+
+
+# ------------------------------------------- conversations / streaming
+
+def test_conversations_persist_resume_and_isolation(tech, other):
+    first = client.post("/api/v1/ai/chat", headers=tech, json={
+        "question": "What are the cavitation symptoms?",
+        "equipment_id": "EQ-1001"}).json()
+    conv_id = first["conversation_id"]
+    assert first["message_id"] and first["suggested_follow_ups"]
+    second = client.post("/api/v1/ai/chat", headers=tech, json={
+        "question": "How do I inspect the mechanical seal?",
+        "equipment_id": "EQ-1001", "conversation_id": conv_id}).json()
+    assert second["conversation_id"] == conv_id
+    listing = client.get("/api/v1/ai/conversations", headers=tech).json()
+    assert any(c["id"] == conv_id and c["message_count"] == 4
+               for c in listing["items"])
+    detail = client.get(f"/api/v1/ai/conversations/{conv_id}",
+                        headers=tech).json()
+    roles = [m["role"] for m in detail["messages"]]
+    assert roles == ["user", "assistant", "user", "assistant"]
+    assert detail["messages"][1]["citations"]
+    assert detail["messages"][1]["llm"]["provider"] is not None
+    # Another user/org cannot resume it.
+    assert client.get(f"/api/v1/ai/conversations/{conv_id}",
+                      headers=other).status_code == 404
+    assert client.post("/api/v1/ai/chat", headers=other, json={
+        "question": "cavitation?", "conversation_id": conv_id}
+    ).status_code == 404
+
+
+def test_chat_stream_sse(tech):
+    resp = client.post("/api/v1/ai/chat/stream", headers=tech, json={
+        "question": "What are the cavitation symptoms?",
+        "equipment_id": "EQ-1001"})
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    assert "event: meta" in resp.text
+    assert "event: token" in resp.text
+    assert "event: done" in resp.text
+    assert "cavitation" in resp.text.lower()
+
+
+def test_citation_source_viewer(tech, other):
+    chat = client.post("/api/v1/ai/chat", headers=tech, json={
+        "question": "cavitation symptoms rattling noise",
+        "equipment_id": "EQ-1001"}).json()
+    cite = chat["citations"][0]
+    assert cite["scores"]["bm25"] > 0 and cite["scores"]["vector"] > 0
+    src = client.get(f"/api/v1/ai/citations/{cite['chunk_id']}",
+                     headers=tech)
+    assert src.status_code == 200
+    assert src.json()["page"] == cite["page"]
+    assert src.json()["text"]
+    src2 = client.get(
+        f"/api/v1/documents/{cite['document_id']}/chunks/{cite['chunk_id']}",
+        headers=tech)
+    assert src2.status_code == 200
+    assert client.get(f"/api/v1/ai/citations/{cite['chunk_id']}",
+                      headers=other).status_code == 404
+
+
+def test_hybrid_retrieval_scores_and_eval_baseline():
+    user = main_module.store.users_by_email[TECH[0]]
+    chunks = main_module.retrieve(
+        user, "cavitation rattling gravel noise vibration", "EQ-1001", limit=5)
+    assert chunks and chunks[0]["document_id"] == "doc-pump-manual"
+    assert chunks[0]["_vector"] > 0 and chunks[0]["_bm25"] > 0
+    assert main_module.embed_text("pump cavitation") != \
+        main_module.embed_text("compressor overheating")
+    import eval_retrieval
+    result = eval_retrieval.run()
+    assert result["recall_at_5"] >= 0.85, result
+    assert result["mrr"] > 0
+
+
+# --------------------------------------------- documents: states/version
+
+def test_document_states_versioning_and_supersede(engineer, tech):
+    unique = f"versionterm{uuid.uuid4().hex[:8]}"
+    v1 = client.post("/api/v1/documents", headers=engineer, json={
+        "title": "Versioned Guide",
+        "text": f"The {unique} old procedure says check the guard.",
+        "equipment_id": "EQ-1001"}).json()
+    assert v1["version"] == 1 and v1["ingestion_state"] == "completed"
+    assert [h["state"] for h in v1["state_history"]] == [
+        "queued", "processing", "completed"]
+    v2 = client.post("/api/v1/documents", headers=engineer, json={
+        "title": "Versioned Guide",
+        "text": f"The {unique} new procedure says check the guard and log it.",
+        "equipment_id": "EQ-1001",
+        "supersedes_document_id": v1["id"]}).json()
+    assert v2["version"] == 2 and v2["supersedes"] == v1["id"]
+    old = client.get(f"/api/v1/documents/{v1['id']}/status",
+                     headers=tech).json()
+    assert old["status"] == "superseded" and old["superseded_by"] == v2["id"]
+    chat = client.post("/api/v1/ai/chat", headers=tech, json={
+        "question": f"What is the {unique} procedure?",
+        "equipment_id": "EQ-1001"}).json()
+    assert all(c["document_id"] != v1["id"] for c in chat["citations"])
+    assert any(c["document_id"] == v2["id"] for c in chat["citations"])
+    listing = client.get("/api/v1/documents?status=completed",
+                         headers=tech).json()
+    assert listing["total"] >= 1
+    assert all(d["status"] == "completed" for d in listing["items"])
+
+
+def test_document_retry_failed_ingestion(engineer, tech):
+    unique = f"retryterm{uuid.uuid4().hex[:8]}"
+    doc = client.post("/api/v1/documents", headers=engineer, json={
+        "title": "Retry Guide",
+        "text": f"The {unique} checklist for daily rounds.",
+        "equipment_id": "EQ-1002"}).json()
+    # Simulate a failed ingestion job, then retry through the API.
+    stored = main_module.store.documents[doc["id"]]
+    for cid in list(stored["chunk_ids"]):
+        main_module.store.chunks.pop(cid, None)
+    stored["chunk_ids"] = []
+    stored["chunk_count"] = 0
+    main_module._set_ingestion_state(stored, "failed", "simulated failure")
+    assert client.post(f"/api/v1/documents/{doc['id']}/retry",
+                       headers=tech, json={}).status_code == 403
+    retried = client.post(f"/api/v1/documents/{doc['id']}/retry",
+                          headers=engineer, json={})
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["status"] == "completed"
+    assert retried.json()["attempts"] == 2
+    chat = client.post("/api/v1/ai/chat", headers=tech, json={
+        "question": f"What is the {unique} checklist?",
+        "equipment_id": "EQ-1002"}).json()
+    assert chat["insufficient_evidence"] is False
+    # Completed docs cannot be retried without replacement text.
+    assert client.post(f"/api/v1/documents/{doc['id']}/retry",
+                       headers=engineer, json={}).status_code == 409
+
+
+def test_restricted_document_access_filter(engineer, tech):
+    unique = f"restrictedterm{uuid.uuid4().hex[:8]}"
+    doc = client.post("/api/v1/documents", headers=engineer, json={
+        "title": "Restricted Note", "access_level": "restricted",
+        "text": f"The {unique} calibration is engineer-only.",
+        "equipment_id": "EQ-1001"}).json()
+    chat = client.post("/api/v1/ai/chat", headers=tech, json={
+        "question": f"What is the {unique} calibration?",
+        "equipment_id": "EQ-1001"}).json()
+    assert all(c["document_id"] != doc["id"] for c in chat["citations"])
+    assert client.get(f"/api/v1/documents/{doc['id']}",
+                      headers=tech).status_code == 404
+    assert client.get(f"/api/v1/documents/{doc['id']}",
+                      headers=engineer).status_code == 200
+
+
+# ------------------------------------------------ work orders deepening
+
+def _make_wo(headers, **overrides):
+    payload = {"title": "MVP completion test job",
+               "description": "Inspect and document the finding.",
+               "equipment_id": "EQ-1001", "priority": "High",
+               "assigned_to": TECH[0]}
+    payload.update(overrides)
+    resp = client.post("/api/v1/work-orders", headers=headers, json=payload)
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def test_work_order_notes_audit_idempotent_patch_and_conflict(tech):
+    wo = _make_wo(tech, notes="Initial note from creator")
+    assert wo["notes"] and wo["updates"][0]["type"] == "created"
+    assert wo["assigned_to"] == TECH[0]
+    headers = {**tech, "Idempotency-Key": f"patch-{uuid.uuid4().hex}"}
+    payload = {"status": "Waiting for Approval", "note": "Awaiting parts"}
+    first = client.patch(f"/api/v1/work-orders/{wo['id']}",
+                         headers=headers, json=payload)
+    assert first.status_code == 200, first.text
+    again = client.patch(f"/api/v1/work-orders/{wo['id']}",
+                         headers=headers, json=payload)
+    assert again.json()["version"] == first.json()["version"]
+    notes = [n["text"] for n in again.json()["notes"]]
+    assert notes.count("Awaiting parts") == 1  # no duplicate on retry
+    assert any("Waiting for Approval" in u["detail"]
+               for u in again.json()["updates"])
+    conflict = client.patch(f"/api/v1/work-orders/{wo['id']}", headers=tech,
+                            json={"status": "Cancelled",
+                                  "expected_version": 1})
+    assert conflict.status_code == 409
+    for status in ("Open", "In Progress", "Waiting for Approval",
+                   "Completed", "Cancelled"):
+        resp = client.patch(f"/api/v1/work-orders/{wo['id']}", headers=tech,
+                            json={"status": status})
+        assert resp.status_code == 200 and resp.json()["status"] == status
+
+
+def test_work_order_attachments(tech, other):
+    wo = _make_wo(tech)
+    resp = client.post(
+        f"/api/v1/work-orders/{wo['id']}/attachments", headers=tech,
+        files={"file": ("evidence.jpg", b"\xff\xd8\xff fake jpeg",
+                        "image/jpeg")})
+    assert resp.status_code == 201, resp.text
+    att = resp.json()
+    assert att["size_bytes"] > 0 and "data_base64" not in att
+    listing = client.get(f"/api/v1/work-orders/{wo['id']}/attachments",
+                         headers=tech).json()
+    assert listing["total"] == 1
+    detail = client.get(
+        f"/api/v1/work-orders/{wo['id']}/attachments/{att['id']}",
+        headers=tech).json()
+    assert detail["data_base64"]
+    assert client.get(f"/api/v1/work-orders/{wo['id']}/attachments",
+                      headers=other).status_code == 404
+    bad = client.post(f"/api/v1/work-orders/{wo['id']}/attachments",
+                      headers=tech,
+                      files={"file": ("evil.exe", b"MZ", "application/x")})
+    assert bad.status_code == 422
+    fetched = client.get(f"/api/v1/work-orders/{wo['id']}",
+                         headers=tech).json()
+    assert fetched["attachments"][0]["filename"] == "evidence.jpg"
+
+
+def test_maintenance_report_draft_and_approve(tech, other):
+    wo = _make_wo(tech)
+    assert client.post(f"/api/v1/work-orders/{wo['id']}/report",
+                       headers=tech).status_code == 409  # not completed
+    client.patch(f"/api/v1/work-orders/{wo['id']}", headers=tech, json={
+        "status": "Completed", "findings": "Seal weeping at gland",
+        "actions_taken": "Replaced mechanical seal",
+        "parts_used": ["seal kit SK-1"], "note": "Leak test passed"})
+    report = client.post(f"/api/v1/work-orders/{wo['id']}/report",
+                         headers=tech)
+    assert report.status_code == 201, report.text
+    body = report.json()
+    assert body["status"] == "draft" and body["review_required"] is True
+    assert body["findings"] == "Seal weeping at gland"
+    assert body["parts_used"] == ["seal kit SK-1"]
+    assert body["equipment"]["id"] == "EQ-1001"
+    approved = client.post(
+        f"/api/v1/work-orders/{wo['id']}/report/approve", headers=tech,
+        json={"approved": True, "reviewer_notes": "Looks correct"})
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["approved_by"] == TECH[0]
+    assert client.get(f"/api/v1/work-orders/{wo['id']}/report",
+                      headers=other).status_code == 404
+    history = client.get("/api/v1/equipment/EQ-1001/history",
+                         headers=tech).json()
+    assert any(wo["id"] in h["title"] for h in history["items"])
+
+
+# ------------------------------------------ analytics / audit / metrics
+
+def test_analytics_audit_metrics_rbac(tech, engineer, manager):
+    event = client.post("/api/v1/analytics/events", headers=tech, json={
+        "event_type": "offline_mutation_queued",
+        "properties": {"kind": "work_order_create",
+                       "question": "must not be stored"}})
+    assert event.status_code == 201
+    assert "question" not in event.json()["properties"]
+    assert client.get("/api/v1/analytics/summary",
+                      headers=tech).status_code == 403
+    summary = client.get("/api/v1/analytics/summary",
+                         headers=manager).json()
+    assert summary["events_total"] >= 1
+    assert "work_orders_by_status" in summary
+    assert client.get("/api/v1/audit-logs", headers=tech).status_code == 403
+    assert client.get("/api/v1/audit-logs",
+                      headers=engineer).status_code == 403
+    audit = client.get("/api/v1/audit-logs?limit=5", headers=manager).json()
+    assert audit["total"] >= 1 and len(audit["items"]) <= 5
+    assert client.get("/api/v1/metrics", headers=tech).status_code == 403
+    metrics = client.get("/api/v1/metrics", headers=manager).json()
+    assert metrics["requests_total"] > 0
+    assert metrics["latency_ms"]["p95"] is not None
+    assert "provider_usage" in metrics["llm"]
+    assert metrics["chat"]["total"] >= 1
+
+
+def test_pagination_on_list_endpoints(tech):
+    page = client.get("/api/v1/equipment?limit=1&offset=0",
+                      headers=tech).json()
+    assert page["total"] >= 2 and len(page["items"]) == 1
+    assert page["has_more"] is True
+    page2 = client.get("/api/v1/equipment?limit=1&offset=1",
+                       headers=tech).json()
+    assert page2["items"][0]["id"] != page["items"][0]["id"]
+    wos = client.get("/api/v1/work-orders?limit=2", headers=tech).json()
+    assert len(wos["items"]) <= 2 and "has_more" in wos
+    assert client.get("/api/v1/equipment?limit=0",
+                      headers=tech).status_code == 422
+    assigned = client.get(f"/api/v1/work-orders?assigned_to={TECH[0]}",
+                          headers=tech).json()
+    assert all(w["assigned_to"] == TECH[0] for w in assigned["items"])
