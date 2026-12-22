@@ -1091,28 +1091,46 @@ def build_llm_prompt(question: str, chunks: list[dict],
 
 
 def call_gemini(system: str, user: str) -> dict:
-    """Google Generative Language REST API. Returns text/model/usage."""
-    model = llm_model("gemini")
-    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{model}:generateContent")
-    try:
-        resp = httpx.post(
-            url,
-            headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"],
-                     "Content-Type": "application/json"},
-            json={
-                "system_instruction": {"parts": [{"text": system}]},
-                "contents": [{"role": "user",
-                              "parts": [{"text": user}]}],
-                "generationConfig": {"temperature": 0.2,
-                                     "maxOutputTokens": 800},
-            },
-            timeout=llm_timeout(),
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:  # HTTP error, timeout, bad JSON, missing key
-        raise LLMError(f"gemini: {type(exc).__name__}: {exc}") from exc
+    """Google Generative Language REST API. Returns text/model/usage.
+
+    Free-tier model availability varies by key/project, so on a 404 for
+    the configured model, retry current free Flash aliases before giving
+    up to the next provider.
+    """
+    configured = llm_model("gemini")
+    candidates = list(dict.fromkeys(
+        [configured, "gemini-2.5-flash-lite", "gemini-flash-latest",
+         "gemini-2.0-flash-lite"]))
+    last_exc: Exception | None = None
+    model = configured
+    data = None
+    for model in candidates:
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+               f"{model}:generateContent")
+        try:
+            resp = httpx.post(
+                url,
+                headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"],
+                         "Content-Type": "application/json"},
+                json={
+                    "system_instruction": {"parts": [{"text": system}]},
+                    "contents": [{"role": "user",
+                                  "parts": [{"text": user}]}],
+                    "generationConfig": {"temperature": 0.2,
+                                         "maxOutputTokens": 800},
+                },
+                timeout=llm_timeout(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except Exception as exc:  # HTTP error, timeout, bad JSON, missing key
+            last_exc = exc
+            if "404" not in str(exc):
+                break
+    if data is None:
+        raise LLMError(
+            f"gemini: {type(last_exc).__name__}: {last_exc}") from last_exc
     try:
         parts = data["candidates"][0]["content"]["parts"]
         text = "".join(p.get("text", "") for p in parts).strip()
