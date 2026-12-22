@@ -68,12 +68,32 @@ export function safetyWarningFor(text: string): string | null {
   return `⚠ Safety: this involves "${hit}". Stop and follow your site's approved procedure, permit, and lockout/tagout rules. Do not rely on this app for safety-critical decisions — escalate to a supervisor.`;
 }
 
-export interface Citation { doc: string; page: number; section: string; equipmentId: string }
+export interface Citation {
+  doc: string; page: number; section: string; equipmentId: string;
+  chunkId?: string; documentId?: string; excerpt?: string;
+}
 export interface Answer {
   text: string;
   citations: Citation[];
   insufficientEvidence: boolean;
   safetyWarning: string | null;
+  suggestedFollowUps: string[];
+}
+
+export function suggestedFollowUps(
+  chunks: { doc: string }[], equipmentId?: string | null,
+): string[] {
+  if (!chunks.length) {
+    return ['Which manual covers this equipment?',
+      'What should I record before escalating?'];
+  }
+  const out = [`What else does the ${chunks[0].doc} say about this?`];
+  if (equipmentId) {
+    out.push(`What is the maintenance history for ${equipmentId}?`);
+    out.push(`Create a work order for ${equipmentId} from this finding`);
+  }
+  out.push('What safety precautions apply before starting this work?');
+  return out.slice(0, 3);
 }
 
 export function answerQuestion(
@@ -85,17 +105,20 @@ export function answerQuestion(
     return {
       text: 'I don\'t have enough evidence in the available manuals to answer that. I won\'t guess at specifications or procedures. Try rephrasing, select the equipment for context, check the full manual, or escalate to a supervisor.',
       citations: [], insufficientEvidence: true, safetyWarning,
+      suggestedFollowUps: suggestedFollowUps([], equipmentId),
     };
   }
   const parts = found.map(({ chunk }) => chunk.text);
   const citations = found.map(({ chunk }) => ({
-    doc: chunk.doc, page: chunk.page, section: chunk.section, equipmentId: chunk.equipmentId,
+    doc: chunk.doc, page: chunk.page, section: chunk.section,
+    equipmentId: chunk.equipmentId, chunkId: chunk.id, excerpt: chunk.text,
   }));
   const citeLine = citations.map((c, i) => `[${i + 1}] ${c.doc}, p.${c.page} — ${c.section}`).join('\n');
   return {
     text: `${parts.join('\n\n')}\n\nSources:\n${citeLine}\n\n(Demo manuals are synthetic. Always verify against the manufacturer's current manual and site procedure.)`,
     citations, insufficientEvidence: false,
     safetyWarning: safetyWarning ?? safetyWarningFor(parts.join(' ')),
+    suggestedFollowUps: suggestedFollowUps(citations, equipmentId),
   };
 }
 
@@ -126,15 +149,32 @@ export function filterWorkOrders(
   });
 }
 
-export const NEXT_STATUS: Record<WorkOrderStatus, WorkOrderStatus> = {
-  open: 'in_progress', in_progress: 'done', blocked: 'in_progress', done: 'open',
+export const WORK_ORDER_STATUSES: WorkOrderStatus[] = [
+  'open', 'in_progress', 'waiting_for_approval', 'completed', 'cancelled',
+];
+export const STATUS_LABEL: Record<WorkOrderStatus, string> = {
+  open: 'Open', in_progress: 'In Progress',
+  waiting_for_approval: 'Waiting for Approval', completed: 'Completed',
+  cancelled: 'Cancelled', blocked: 'Waiting for Approval', done: 'Completed',
 };
+export const NEXT_STATUS: Record<WorkOrderStatus, WorkOrderStatus> = {
+  open: 'in_progress', in_progress: 'waiting_for_approval',
+  waiting_for_approval: 'completed', completed: 'completed',
+  cancelled: 'open', blocked: 'in_progress', done: 'completed',
+};
+export function normaliseStatus(s: WorkOrderStatus): WorkOrderStatus {
+  if (s === 'blocked') return 'waiting_for_approval';
+  if (s === 'done') return 'completed';
+  return s;
+}
 
 /* ---------------- Sync queue ---------------- */
 export type SyncState = 'pending' | 'synced' | 'failed';
 export interface SyncItem {
   id: string;
-  kind: 'work_order_create' | 'work_order_status' | 'feedback';
+  kind: 'work_order_create' | 'work_order_status' | 'feedback'
+    | 'work_order_note' | 'attachment' | 'report_approve' | 'document_upload'
+    | 'analytics_event';
   payload: Record<string, unknown>;
   state: SyncState;
   attempts: number;

@@ -6,7 +6,7 @@
  * approved procedures and the manufacturer's current manual.
  */
 
-export type Role = 'technician' | 'supervisor' | 'admin';
+export type Role = 'technician' | 'engineer' | 'manager';
 
 export interface DemoUser {
   id: string;
@@ -15,6 +15,8 @@ export interface DemoUser {
   role: Role;
   /** Demo-only password hint shown in the app. Not a real credential. */
   demoPassword: string;
+  /** Synthetic backend demo password, used only when EXPO_PUBLIC_API_URL is set. */
+  backendPassword: string;
 }
 
 export type EquipmentStatus = 'operational' | 'degraded' | 'down' | 'maintenance';
@@ -44,9 +46,22 @@ export interface ManualChunk {
   keywords: string[];
 }
 
-export type WorkOrderStatus = 'open' | 'in_progress' | 'blocked' | 'done';
+export type WorkOrderStatus =
+  | 'open' | 'in_progress' | 'waiting_for_approval' | 'completed' | 'cancelled'
+  | 'blocked' | 'done'; // blocked/done: legacy cached values, mapped on load
 export type Priority = 'low' | 'medium' | 'high' | 'critical';
 
+export interface WorkOrderNote { id: string; author: string; text: string; at: string }
+export interface WorkOrderAttachment {
+  id: string; filename: string; sizeBytes?: number; uri?: string;
+  uploadedBy: string; uploadedAt: string; syncState: 'synced' | 'pending' | 'failed';
+}
+export interface MaintenanceReport {
+  status: 'draft' | 'approved' | 'changes_requested';
+  reviewRequired: boolean; generatedAt: string;
+  findings: string; actionsTaken: string; partsUsed: string[];
+  approvedBy?: string; reviewerNotes?: string;
+}
 export interface WorkOrder {
   id: string;
   title: string;
@@ -58,12 +73,31 @@ export interface WorkOrder {
   due: string;
   createdAt: string;
   syncState: 'synced' | 'pending' | 'failed';
+  notes?: WorkOrderNote[];
+  attachments?: WorkOrderAttachment[];
+  findings?: string;
+  actionsTaken?: string;
+  partsUsed?: string[];
+  report?: MaintenanceReport;
+  version?: number;
 }
 
+export interface DemoDocument {
+  id: string; title: string; equipmentId: string | null;
+  status: 'queued' | 'processing' | 'completed' | 'failed' | 'superseded';
+  version: number; chunkCount: number; accessLevel: string; error?: string;
+}
+
+export const SEED_DOCUMENTS: DemoDocument[] = [
+  { id: 'doc-pump-manual', title: 'Centrifugal Pump Operations Manual', equipmentId: 'EQ-1001', status: 'completed', version: 1, chunkCount: 3, accessLevel: 'internal' },
+  { id: 'doc-compressor-manual', title: 'Air Compressor Service Manual', equipmentId: 'EQ-1002', status: 'completed', version: 1, chunkCount: 2, accessLevel: 'internal' },
+  { id: 'doc-safety-procedures', title: 'Site Safety Procedures', equipmentId: null, status: 'completed', version: 1, chunkCount: 1, accessLevel: 'internal' },
+];
+
 export const DEMO_USERS: DemoUser[] = [
-  { id: 'u-tech', name: 'Alex Rivera (Demo)', email: 'tech@fieldiq.demo', role: 'technician', demoPassword: 'demo' },
-  { id: 'u-super', name: 'Sam Chen (Demo)', email: 'supervisor@fieldiq.demo', role: 'supervisor', demoPassword: 'demo' },
-  { id: 'u-admin', name: 'Jordan Lee (Demo)', email: 'admin@fieldiq.demo', role: 'admin', demoPassword: 'demo' },
+  { id: 'u-tech', name: 'Alex Rivera (Demo)', email: 'tech@fieldiq.demo', role: 'technician', demoPassword: 'demo', backendPassword: 'tech1234' },
+  { id: 'u-eng', name: 'Sam Chen (Demo)', email: 'engineer@fieldiq.demo', role: 'engineer', demoPassword: 'demo', backendPassword: 'eng1234' },
+  { id: 'u-mgr', name: 'Jordan Lee (Demo)', email: 'manager@fieldiq.demo', role: 'manager', demoPassword: 'demo', backendPassword: 'mgr1234' },
 ];
 
 export const SEED_EQUIPMENT: Equipment[] = [
