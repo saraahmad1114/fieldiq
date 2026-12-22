@@ -5,8 +5,8 @@ iOS-first React Native (Expo + TypeScript) app + Python FastAPI backend for indu
 **Core workflow:** identify equipment (search/QR) → retrieve approved knowledge → cited troubleshooting → document the work (work orders), online or offline.
 
 ## Architecture
-- `apps/mobile` — Expo app: Home / Equipment / AI Assistant / Work Orders / Profile tabs, QR scan (expo-camera) with manual fallback, offline cache + drafts + sync queue (AsyncStorage), secure session storage, grounded cited answers with insufficient-evidence and safety warnings.
-- `backend` — FastAPI modular monolith: auth + roles (technician/engineer/manager), organization isolation, equipment/QR/history, document ingestion + chunking, keyword (BM25-ish) retrieval, cited `/ai/chat` (extractive by default, optional free-tier LLM), work orders with idempotency keys, feedback, consistent error envelope + request IDs.
+- `apps/mobile` — Expo app: Home / Equipment / AI Assistant / Work Orders / Profile tabs, QR scan (expo-camera) with manual fallback, conversation list/resume, tappable citations with source viewer, suggested follow-ups, work-order detail (notes, all 5 statuses, photo attachments, report draft + approve), document upload + ingestion status (engineer/manager), password reset, manager analytics, offline cache + drafts + sync queue (AsyncStorage), secure session storage. With `EXPO_PUBLIC_API_URL` set it signs in to the real API and chats against it; otherwise clearly-labelled demo/offline mode.
+- `backend` — FastAPI modular monolith: auth lifecycle (login/logout/refresh rotation/password reset/me, token expiry, disabled accounts), roles (technician/engineer/manager) + manager user management, organization isolation, equipment CRUD/QR/history, document ingestion with queued/processing/completed/failed states + retry + versioning/supersede + access levels, hybrid retrieval (BM25 + local TF-IDF/hash-vector cosine + rerank; Qdrant when `QDRANT_URL` set), cited `/ai/chat` + SSE `/ai/chat/stream`, persisted conversations, suggested follow-ups, source-viewer endpoints, work orders (assignee, notes/audit trail, attachments, report drafts with human approval, create+PATCH idempotency, version-conflict protection), analytics events + summary, manager audit logs, metrics endpoint, pagination, consistent error envelope + request IDs + structured logs.
 
 ## Run mobile (free preview on iPhone)
 ```bash
@@ -29,11 +29,32 @@ Or: `docker compose up backend`
 - High-risk topics (lockout/tagout, electrical, pressure, bypassing interlocks, confined space) trigger a warning to follow approved procedures and use qualified personnel. FieldIQ never operates machinery or replaces approved procedures.
 - All equipment/manuals are synthetic demo data.
 
+## MVP feature matrix vs PRD v1.0
+
+| PRD area | Status | Notes |
+|---|---|---|
+| 4.1 Auth & onboarding (P0) | ✅ | Login/logout/refresh rotation/password reset/me, expiry, disabled accounts, org+role, SecureStore. Reset token returned in-band only in demo mode (no mailer at $0). |
+| 4.2 Equipment (P0) | ✅ | List/search/detail/history, create/update (engineer/manager), offline cache. |
+| 4.3 QR scanning (P0) | ✅ | Camera permission on entry, duplicate-scan guard, manual fallback. Needs physical device to verify camera. |
+| 4.4 AI assistant (P0) | ✅ | Conversations persist/resume, equipment context, SSE streaming, citations + source viewer, feedback, follow-ups, insufficient-evidence, safety warnings. |
+| 4.5 Document ingestion (P0) | ✅* | PDF/TXT/DOCX/MD, page metadata, queued/processing/completed/failed + retry, version/supersede, access filters. *Embeddings are local TF-IDF/hash vectors; Qdrant adapter activates with `QDRANT_URL`. |
+| 4.6 Work orders (P0) | ✅ | CRUD, assignee, notes/audit trail, attachments (5 MB, type-validated), all 5 statuses, create+PATCH idempotency, version conflicts. |
+| 4.7 Maintenance reports (P1) | ✅ | Structured draft from Completed WO (findings/actions/parts/photos/timestamps), human review + approve required. |
+| 4.8 Offline mode (P0) | ✅* | Cached equipment/WOs/conversations/documents, drafts survive restart, sync queue pending/failed/synced + retry. *AsyncStorage, not Expo SQLite; conflict = version check on PATCH. |
+| 7 RAG requirements | ✅* | Hybrid BM25+vector, rerank, metadata/permission filters, citation validation, eval dataset + harness (`EVAL.md`: Recall@5 1.000 / MRR 1.000 on 10 synthetic cases — small-set caveat). |
+| 8 API surface | ✅ | All PRD endpoints under `/api/v1` plus documents list/retry/chunks, users, analytics, audit-logs, metrics. Pagination + request IDs + error envelope. |
+| 12 Analytics/observability | ✅* | Product events, manager analytics, audit logs, `/api/v1/metrics` (latency p50/p95, provider usage/tokens/failures). *In-process substitutes for OpenTelemetry/Sentry/Langfuse (no accounts at $0). |
+| 13 Testing | ✅* | 46 backend pytest tests (auth, isolation, RBAC, ingestion, hybrid retrieval, WO/report, analytics, pagination, LLM fallback mocked), mobile full `tsc --noEmit` + core logic checks. *No Maestro E2E / device test yet. |
+
 ## Honest MVP limitations / production path
-- No Qdrant, Postgres, S3, or Celery yet ($0 constraint): retrieval is keyword/BM25-ish behind a module boundary ready for hybrid vector+keyword; store is in-memory (resets on restart). LLM generation is optional free-tier (below); without keys answers are extractive.
-- No App Store/TestFlight build: that needs an Apple Developer account ($99/yr) and EAS/Xcode build. Expo Go preview is free.
-- Document upload accepts TXT/MD/PDF/DOCX (10 MB limit, engineer/manager only; PDF page numbers preserved in citations, DOCX has no fixed pagination so it cites page 1; scanned PDFs need OCR). Embeddings, streaming SSE, attachments/photos, and push are next steps per PRD roadmap.
-- Mobile typecheck: core/data strict-tsc verified; full Expo typecheck after `npm install`.
+- **In-memory store** (Postgres substitute at $0): resets on restart/redeploy; demo data reseeds. Attachments are base64 in memory (S3 substitute), ingestion runs synchronously in-process (Celery/Redis substitute) with real states/retry.
+- **Local TF-IDF/hash embeddings** (hosted-embedding substitute): lexical, not true semantic. Set `QDRANT_URL` to use the Qdrant adapter; permission filters stay in the API either way.
+- **No email provider**: password-reset tokens are returned in-band only when `FIELDIQ_DEMO_MODE=1` (default for this synthetic demo). Set it to `0` and wire a mailer before real users.
+- **No App Store/TestFlight**: needs an Apple Developer account ($99/yr) and an EAS/Xcode build. Expo Go preview is free. Privacy policy/App Store metadata not prepared.
+- **No Sentry/Langfuse/OpenTelemetry accounts**: structured JSON logs + `/api/v1/metrics` + audit logs substitute; metrics reset on restart.
+- **Mobile state**: AsyncStorage instead of Expo SQLite/TanStack Query/Zustand/Expo Router; single-file tab navigation. Document/image pickers load lazily with manual fallbacks.
+- Document upload accepts TXT/MD/PDF/DOCX (10 MB, engineer/manager; PDF page numbers preserved, DOCX cites page 1; scanned PDFs need OCR). LLM generation is optional free-tier (below); without keys answers are extractive.
+- Password hashing is salted SHA-256 for the demo; production should use Argon2/bcrypt + Postgres row-level security + signed URLs + malware scanning.
 
 ## Free-tier LLM setup (Gemini + Groq, $0)
 FieldIQ tries providers in order — **Gemini first, Groq fallback, then extractive** — so one free tier rate-limiting doesn't break answers. Response `llm` metadata reports the provider/model actually used, latency, token usage (when returned), attempted providers, and fallback reason.
@@ -44,9 +65,9 @@ FieldIQ tries providers in order — **Gemini first, Groq fallback, then extract
    ```bash
    export LLM_PROVIDER_ORDER=gemini,groq
    export GEMINI_API_KEY=...        # never commit, never in the mobile app
-   export GEMINI_MODEL=gemini-2.0-flash
+   export GEMINI_MODEL=gemini-2.5-flash
    export GROQ_API_KEY=...
-   export GROQ_MODEL=llama-3.3-70b-versatile
+   export GROQ_MODEL=openai/gpt-oss-120b
    ```
    With Docker Compose, export the same variables in your shell first — they are passed through.
 4. Restart the backend. Either key alone works; `LLM_PROVIDER=none` forces extractive answers; `LLM_PROVIDER_ORDER=groq,gemini` reverses priority.

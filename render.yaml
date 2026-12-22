@@ -9,6 +9,8 @@ services:
     envVars:
       - key: LLM_PROVIDER_ORDER
         value: gemini,groq
+      - key: FIELDIQ_DEMO_MODE
+        value: "1"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
