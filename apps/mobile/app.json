@@ -1,1 +1,43 @@
-{"expo":{"android":{"package":"com.saraahmad.fieldiq","permissions":["android.permission.CAMERA"]},"ios":{"bundleIdentifier":"com.saraahmad.fieldiq","infoPlist":{"NSCameraUsageDescription":"FieldIQ uses the camera to scan equipment QR codes so you can open the right asset, manuals, and work orders."},"supportsTablet":true},"name":"FieldIQ","orientation":"portrait","plugins":[["expo-camera",{"cameraPermission":"FieldIQ uses the camera to scan equipment QR codes so you can open the right asset, manuals, and work orders.","microphonePermission":false,"recordAudioAndroid":false}],"expo-secure-store"],"scheme":"fieldiq","slug":"fieldiq","userInterfaceStyle":"light","version":"1.0.0"}}
+{
+  "expo": {
+    "android": {
+      "package": "com.saraahmad.fieldiq",
+      "permissions": [
+        "android.permission.CAMERA"
+      ]
+    },
+    "ios": {
+      "bundleIdentifier": "com.saraahmad.fieldiq",
+      "infoPlist": {
+        "NSCameraUsageDescription": "FieldIQ uses the camera to scan equipment QR codes and capture work-order evidence photos.",
+        "NSPhotoLibraryUsageDescription": "FieldIQ lets you attach equipment photos as work-order evidence."
+      },
+      "supportsTablet": true
+    },
+    "name": "FieldIQ",
+    "orientation": "portrait",
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "FieldIQ uses the camera to scan equipment QR codes so you can open the right asset, manuals, and work orders.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "FieldIQ lets you attach equipment photos as work-order evidence.",
+          "cameraPermission": "FieldIQ uses the camera to capture work-order evidence photos."
+        }
+      ],
+      "expo-document-picker"
+    ],
+    "scheme": "fieldiq",
+    "slug": "fieldiq",
+    "userInterfaceStyle": "light",
+    "version": "1.0.0"
+  }
+}
